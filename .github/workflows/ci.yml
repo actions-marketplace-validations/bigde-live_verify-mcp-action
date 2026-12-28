@@ -17,9 +17,9 @@ jobs:
         run: |
           python3 -c "import yaml; d = yaml.safe_load(open('action.yml')); assert d['name'] and d['branding']['icon'] == 'shield'"
 
-      - name: Run live smoke audit against AgentTrustLabs MCP
+      - name: Run live smoke audit against EU AI Act MCP Server
         uses: ./
         with:
-          target_url: 'https://agenttrustlabs.com/mcp'
+          target_url: 'https://aiact.bigde.live/mcp'
           min_score: '70'
           fail_on_poisoning: 'true'
