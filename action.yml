@@ -1,0 +1,206 @@
+name: 'AgentTrustLabs MCP Security & Schema Pinning Gate'
+description: 'Audit remote MCP servers for tool poisoning, RFC 8785 SHA-256 schema drift, and OAuth/TLS posture in CI/CD.'
+author: 'AgentTrustLabs (BIGDE)'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  target_url:
+    description: 'Public HTTPS URL of the MCP server or domain to audit (e.g. https://mcp.yourdomain.com/mcp)'
+    required: true
+  min_score:
+    description: 'Minimum acceptable AgentTrustLabs Trust Score (0-100) before failing the CI gate'
+    required: false
+    default: '70'
+  fail_on_poisoning:
+    description: 'Fail the workflow if static prompt-injection or zero-width steganography markers are detected'
+    required: false
+    default: 'true'
+  fail_on_drift:
+    description: 'Fail if unexpected schema drift is detected (Team & CI Gate 199 EUR/mo)'
+    required: false
+    default: 'false'
+  expected_schema_hash:
+    description: 'Optional pinned 64-hex RFC 8785 SHA-256 schema digest to enforce zero drift (Team & CI Gate 199 EUR/mo)'
+    required: false
+    default: ''
+  api_key:
+    description: 'Optional AgentTrustLabs API key (atl_live_...) for uncapped CI, SARIF v2.1.0 & drift lock'
+    required: false
+    default: ''
+  emit_sarif:
+    description: 'SARIF v2.1.0 output mode: auto (SARIF on Team/Agency keys, JSON on Free/Builder), true, or false'
+    required: false
+    default: 'auto'
+  sarif_file:
+    description: 'Output file path when SARIF v2.1.0 is emitted (Team & CI Gate)'
+    required: false
+    default: 'agenttrustlabs.sarif.json'
+  api_origin:
+    description: 'AgentTrustLabs API origin'
+    required: false
+    default: 'https://agenttrustlabs.com'
+
+outputs:
+  sarif_file:
+    description: 'Path to generated SARIF v2.1.0 report (empty string in Free JSON mode)'
+    value: ${{ steps.audit.outputs.sarif_file }}
+  grade:
+    description: 'Evaluated AgentTrustLabs Trust Grade (A+, A, B, C, D, F)'
+    value: ${{ steps.audit.outputs.grade }}
+  score:
+    description: 'Evaluated numeric Trust Score (0-100)'
+    value: ${{ steps.audit.outputs.score }}
+  schema_hash:
+    description: 'Canonical RFC 8785 SHA-256 digest of the discovered MCP tool manifest'
+    value: ${{ steps.audit.outputs.schema_hash }}
+  verify_url:
+    description: 'Public Trust Passport URL on AgentTrustLabs'
+    value: ${{ steps.audit.outputs.verify_url }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Execute AgentTrustLabs MCP Audit
+      id: audit
+      shell: bash
+      env:
+        INPUT_TARGET_URL: ${{ inputs.target_url }}
+        INPUT_MIN_SCORE: ${{ inputs.min_score }}
+        INPUT_FAIL_POISONING: ${{ inputs.fail_on_poisoning }}
+        INPUT_FAIL_DRIFT: ${{ inputs.fail_on_drift }}
+        INPUT_EXPECTED_HASH: ${{ inputs.expected_schema_hash }}
+        INPUT_API_KEY: ${{ inputs.api_key }}
+        INPUT_EMIT_SARIF: ${{ inputs.emit_sarif }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif_file }}
+        INPUT_API_ORIGIN: ${{ inputs.api_origin }}
+      run: |
+        set -euo pipefail
+
+        ORIGIN="${INPUT_API_ORIGIN%/}"
+        REQUEST_FORMAT="json"
+        FAIL_DRIFT_BOOL=false
+        if [ "${INPUT_FAIL_DRIFT:-false}" = "true" ]; then
+          FAIL_DRIFT_BOOL=true
+        fi
+        EFFECTIVE_EXPECTED_HASH="${INPUT_EXPECTED_HASH:-}"
+
+        if [ "${INPUT_EMIT_SARIF:-auto}" = "true" ]; then
+          REQUEST_FORMAT="sarif"
+        elif [ "${INPUT_EMIT_SARIF:-auto}" = "auto" ] && [ -n "${INPUT_API_KEY:-}" ]; then
+          REQUEST_FORMAT="sarif"
+        elif [ -z "${INPUT_API_KEY:-}" ]; then
+          if [ "$FAIL_DRIFT_BOOL" = "true" ] || [ -n "$EFFECTIVE_EXPECTED_HASH" ]; then
+            echo "::warning::Cryptographic drift locking (fail_on_drift / expected_schema_hash) and GitHub Security Tab SARIF require a Team & CI Gate API key (199 EUR/mo at https://agenttrustlabs.com/pricing). Running free passive Trust Score & Tool-Poisoning check."
+            FAIL_DRIFT_BOOL=false
+            EFFECTIVE_EXPECTED_HASH=""
+          fi
+        fi
+
+        run_verify() {
+          local fmt="$1"
+          local drift_flag="$2"
+          local exp_hash="$3"
+          local out_file="$4"
+          local payload
+          payload=$(jq -cn \
+            --arg url "$INPUT_TARGET_URL" \
+            --argjson min_score "${INPUT_MIN_SCORE:-70}" \
+            --argjson fail_on_poisoning "${INPUT_FAIL_POISONING:-true}" \
+            --argjson fail_on_drift "$drift_flag" \
+            --arg expected_hash "$exp_hash" \
+            --arg format "$fmt" \
+            '{url: $url, min_score: $min_score, fail_on_poisoning: $fail_on_poisoning, fail_on_drift: $fail_on_drift, format: $format} + (if $expected_hash != "" then {expected_schema_hash: $expected_hash} else {} end)')
+
+          local auth_args=()
+          if [ -n "${INPUT_API_KEY:-}" ]; then
+            auth_args=(-H "Authorization: Bearer ${INPUT_API_KEY}")
+          fi
+
+          curl -sS -w "%{http_code}" -o "$out_file" \
+            -X POST "${ORIGIN}/api/v1/ci/verify" \
+            -H "Content-Type: application/json" \
+            "${auth_args[@]}" \
+            -d "$payload"
+        }
+
+        TMP_RESP="$(mktemp)"
+        trap 'rm -f "$TMP_RESP"' EXIT
+
+        HTTP_CODE=$(run_verify "$REQUEST_FORMAT" "$FAIL_DRIFT_BOOL" "$EFFECTIVE_EXPECTED_HASH" "$TMP_RESP")
+
+        # Auto-downgrade Builder (39 EUR/mo) keys cleanly from SARIF to JSON without failing
+        if [ "$HTTP_CODE" = "402" ] && [ "${INPUT_EMIT_SARIF:-auto}" = "auto" ] && [ -n "${INPUT_API_KEY:-}" ]; then
+          echo "::notice::SARIF v2.1.0 & drift locking require Team & CI Gate (199 EUR/mo). Running uncapped JSON security gate with your API key (https://agenttrustlabs.com/pricing)."
+          REQUEST_FORMAT="json"
+          FAIL_DRIFT_BOOL=false
+          EFFECTIVE_EXPECTED_HASH=""
+          HTTP_CODE=$(run_verify "json" "false" "" "$TMP_RESP")
+        fi
+
+        if [ ! -s "$TMP_RESP" ]; then
+          echo "::error::Empty response from AgentTrustLabs CI endpoint (HTTP $HTTP_CODE)"
+          exit 1
+        fi
+
+        if [ "$HTTP_CODE" = "402" ] || [ "$HTTP_CODE" = "429" ]; then
+          ERR_MSG=$(jq -r '.error // "Payment or rate-limit threshold reached"' "$TMP_RESP" 2>/dev/null || echo "HTTP $HTTP_CODE")
+          UPGRADE_URL=$(jq -r '.upgrade_url // "https://agenttrustlabs.com/pricing"' "$TMP_RESP" 2>/dev/null || echo "https://agenttrustlabs.com/pricing")
+          echo "::error::${ERR_MSG} (${UPGRADE_URL})"
+          {
+            echo "sarif_file="
+            echo "grade=UNKNOWN"
+            echo "score=0"
+            echo "schema_hash="
+            echo "verify_url=${UPGRADE_URL}"
+          } >> "$GITHUB_OUTPUT"
+          exit 1
+        fi
+
+        EMITTED_SARIF=""
+        if jq -e '.runs[0].properties' "$TMP_RESP" >/dev/null 2>&1; then
+          cp "$TMP_RESP" "$INPUT_SARIF_FILE"
+          EMITTED_SARIF="$INPUT_SARIF_FILE"
+          GRADE=$(jq -r '.runs[0].properties.grade // "UNKNOWN"' "$TMP_RESP")
+          SCORE=$(jq -r '.runs[0].properties.score // 0' "$TMP_RESP")
+          HASH=$(jq -r '.runs[0].properties.schema_hash // ""' "$TMP_RESP")
+          VERIFY_URL=$(jq -r '.runs[0].tool.driver.informationUri // "https://agenttrustlabs.com"' "$TMP_RESP")
+        else
+          GRADE=$(jq -r '.grade // "UNKNOWN"' "$TMP_RESP" 2>/dev/null || echo "UNKNOWN")
+          SCORE=$(jq -r '.score // 0' "$TMP_RESP" 2>/dev/null || echo "0")
+          HASH=$(jq -r '.schema_hash // ""' "$TMP_RESP" 2>/dev/null || echo "")
+          VERIFY_URL=$(jq -r '.verify_url // "https://agenttrustlabs.com"' "$TMP_RESP" 2>/dev/null || echo "https://agenttrustlabs.com")
+        fi
+
+        {
+          echo "sarif_file=$EMITTED_SARIF"
+          echo "grade=$GRADE"
+          echo "score=$SCORE"
+          echo "schema_hash=$HASH"
+          echo "verify_url=$VERIFY_URL"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "AgentTrustLabs Audit: Grade=${GRADE} (${SCORE}/100) | Schema SHA-256=${HASH:-unpinned} | HTTP=${HTTP_CODE} | Report=${VERIFY_URL}"
+
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          {
+            echo "### AgentTrustLabs MCP Security Gate"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Target URL | \`${INPUT_TARGET_URL}\` |"
+            echo "| Trust Grade | **${GRADE}** (${SCORE}/100) |"
+            echo "| Schema SHA-256 (RFC 8785) | \`${HASH:-unpinned}\` |"
+            echo "| Trust Passport | [Inspect Report](${VERIFY_URL}) |"
+            if [ -z "${INPUT_API_KEY:-}" ]; then
+              echo ""
+              echo "> **Free Mode (capped at Grade B · 15 req/hr shared runner IP):** Upgrade to **Builder (39 EUR/mo)** for your verified **Grade A+** badge & signed Compliance Dossier, or **Team & CI Gate (199 EUR/mo)** for **GitHub Security Tab SARIF v2.1.0**, cryptographic \`fail_on_drift\`, **24/7 hourly rug-pull monitoring**, Slack alerts & Gemini AI forensic diff at [agenttrustlabs.com/pricing](https://agenttrustlabs.com/pricing)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        if [ "$HTTP_CODE" -ge 400 ]; then
+          echo "::error::AgentTrustLabs MCP Security Gate failed (HTTP $HTTP_CODE, Grade $GRADE, Score $SCORE/100). See $VERIFY_URL"
+          exit 1
+        fi

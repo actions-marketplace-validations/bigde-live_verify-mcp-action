@@ -1,0 +1,25 @@
+name: CI — Verify MCP Action
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout action
+        uses: actions/checkout@v4
+
+      - name: Validate action.yml syntax
+        run: |
+          python3 -c "import yaml; d = yaml.safe_load(open('action.yml')); assert d['name'] and d['branding']['icon'] == 'shield'"
+
+      - name: Run live smoke audit against AgentTrustLabs MCP
+        uses: ./
+        with:
+          target_url: 'https://agenttrustlabs.com/mcp'
+          min_score: '70'
+          fail_on_poisoning: 'true'
